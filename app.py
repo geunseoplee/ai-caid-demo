@@ -150,7 +150,7 @@ def load(p):
     st.rerun()
 
 st.sidebar.title("AI-CAID")
-st.sidebar.caption("공개 파일럿 · AI 요청 시 수업 자료가 OpenAI로 전송됩니다. 하루 세션당 15회, 서버 전체 60회까지 이용할 수 있습니다.")
+st.sidebar.caption("AI 연결 · 외부 테스트용 OpenAI API. AI 버튼을 누르면 해당 수업 자료가 OpenAI로 전송됩니다.")
 steps=["학습목표 분석","평가 설계","수업활동 설계","정합성 검증","평가 피드백"]
 step=st.sidebar.radio("설계 단계", steps)
 if st.sidebar.button("예시 수업 불러오기"):
@@ -170,6 +170,7 @@ if not hasattr(s.plan, "theory"):
     s.plan = Plan.model_validate(s.plan.model_dump())
 p=s.plan
 rev=s.get("rev",0)
+st.image(str(Path(__file__).with_name("hufs-logo.png")),width=225)
 st.caption(f"수업설계 작업실   /   {steps.index(step)+1}단계 · 전체 5단계")
 st.progress((steps.index(step)+1)/5)
 st.title(step)
@@ -216,7 +217,7 @@ if step in steps[:3]:
         st.info("활동 시간이 모두 배정되었습니다. 활동을 추가하려면 기존 활동 시간을 조정하세요.")
     if st.button("학습목표 3개 추천받기" if idx==0 else "AI가 "+label+" 제안하기",disabled=not (p.topic.strip() if idx==0 else target) or (idx==2 and not context["남은 시간(분)"])):
         try:
-            with st.spinner("Codex가 수업 자료를 읽고 제안을 작성하고 있습니다."):
+            with st.spinner("AI가 수업 자료를 읽고 제안을 작성하고 있습니다."):
                 s.pop("draft",None)
                 if idx == 0:
                     scope = json.dumps([p.course.strip(),p.topic.strip(),p.year],ensure_ascii=False)
@@ -305,6 +306,7 @@ else:
                             new.id=old.id
                             used.add(old.id)
                         changes.append((kind,old,new,change["reason"]))
+                    s.alternatives={}
                     s.suggestion=(signature,changes,uuid.uuid4().hex)
             except Exception as error:
                 st.error(f"AI 검토 실패 · {error}")
@@ -325,7 +327,31 @@ else:
                     for col,title,item in zip(st.columns(2),["현재","반영 후"],[old,new]):
                         col.caption(title)
                         col.text(describe(item,kind))
-                    if st.checkbox("이 제안 선택",key=f"align-{s.suggestion[2]}-{n}"):
+                    history=s.setdefault("alternatives",{}).get(n,[])
+                    choice, retry=st.columns(2)
+                    check_key=f"align-{s.suggestion[2]}-{n}-{len(history)}"
+                    def regenerate(n=n,new=new,old=old,kind=kind,history=history):
+                        prior=history+[new.text+" · "+new.detail]
+                        fields={"text":{"type":"string"},"detail":{"type":"string"},"reason":{"type":"string"}}
+                        schema={"type":"object","additionalProperties":False,"required":list(fields),"properties":fields}
+                        try:
+                            with st.spinner("이 항목의 다른 설계 방법을 찾고 있습니다."):
+                                raw=generate({"수업":context,"항목 종류":kind,"현재":describe(old,kind),
+                                              "관련 목표":[names[k] for k in new.goals],"배정 시간":new.minutes,
+                                              "이전에 제안한 아이디어":prior},
+                                             "이 항목만 다시 설계하세요. 같은 목표와 배정 시간을 지키면서 이전 제안과 수행 방식이나 산출물이 실질적으로 다른 아이디어를 제시하세요. text는 명칭, detail은 구체적 진행 방법 또는 평가 기준, reason은 교육적 근거입니다.",schema)
+                            alt=json.loads(raw)
+                            if not all(alt[k].strip() for k in fields) or alt["text"]+" · "+alt["detail"] in prior:
+                                raise ValueError("기존 제안과 구별되는 내용을 받지 못했습니다.")
+                            replacement=new.model_copy(update={"text":alt["text"],"detail":alt["detail"]})
+                            changes[n]=(kind,old,replacement,alt["reason"])
+                            s.alternatives[n]=prior
+                        except Exception as error:
+                            s.retry_error=str(error)
+                    retry.button("다른 아이디어 추천",key=f"retry-{s.suggestion[2]}-{n}",on_click=regenerate)
+                    if "retry_error" in s:
+                        st.error("재추천 실패 · "+s.pop("retry_error"))
+                    if choice.checkbox("이 제안 선택",key=check_key):
                         chosen.append((kind,old,new))
             def apply_selected():
                 updated=p.model_copy(deep=True)
@@ -395,12 +421,39 @@ else:
             st.info("수업 정보나 학습목표가 변경되었습니다. 이론적 배경을 검토하세요.")
         theory_key=f"theory-{rev}"
         if st.button("이론적 배경 초안 생성",disabled=not theory_context["학습목표"]):
+            from concurrent.futures import ThreadPoolExecutor, wait
+            from time import monotonic
+            goals=theory_context["학습목표"]
+            sections=[]
+            started=monotonic()
+            status=st.empty()
+            progress=st.progress(0.0)
+            live=st.empty()
             try:
-                with st.spinner("목표 달성에 필요한 개념과 적용 사례를 작성하고 있습니다."):
-                    draft=generate(theory_context,"각 학습목표 달성에 필요한 이론을 한국어 강의자료로 작성하세요. 핵심 개념별로 짧은 소제목, 정의와 원리, 학년에 맞는 구체적인 예시, 목표 수행에 적용하는 방법을 설명하세요. 단락을 빈 줄로 구분하고 마크다운 기호와 확인되지 않은 출처는 생략하세요.")
-                if draft.strip():
-                    s.theory_preview=(rev,source,draft)
+                from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+                context = get_script_run_ctx()
+                with ThreadPoolExecutor(max_workers=1, initializer=lambda: add_script_run_ctx(ctx=context)) as worker:
+                    for index,goal in enumerate(goals):
+                        task_context={**theory_context,"이번에 설명할 목표":goal}
+                        job=worker.submit(generate,task_context,"이번 목표를 달성하는 데 필요한 이론을 한국어 PPT 한 장 분량의 개요로 작성하세요. 첫 줄은 차시의 구체적인 핵심 개념을 담은 짧은 제목, 다음은 '- '로 시작하는 2~3개 항목입니다. 각 항목은 40자 안팎의 한 줄로, 개념의 뜻이나 원리·관계가 드러나는 짧은 구로 쓰세요. 예시는 이해에 꼭 필요할 때만 한 항목에 포함하세요. 학년 수준에 맞추고 학습목표 반복, 서론, 맺음말, 빈 줄은 생략하세요.")
+                        progress.progress(index/len(goals),text=f"학습목표 {index+1}/{len(goals)} 작성 중 · {goal}")
+                        while True:
+                            elapsed=int(monotonic()-started)
+                            status.caption(f"AI 작성 중 · 경과 {elapsed//60}분 {elapsed%60:02d}초")
+                            if wait([job],timeout=1).done:
+                                break
+                        section=job.result().strip()
+                        if not section:
+                            raise ValueError("목표에 대한 초안을 받지 못했습니다.")
+                        sections.append(section)
+                        live.text("\n\n".join(sections))
+                s.theory_preview=(rev,source,"\n\n".join(sections))
+                live.empty()
+                progress.progress(1.0,text=f"작성 완료 · 학습목표 {len(goals)}개")
+                status.caption(f"총 {int(monotonic()-started)}초")
             except Exception as error:
+                progress.empty()
+                status.empty()
                 st.error(f"이론 초안 생성 실패 · {error}")
         if s.get("theory_preview",())[:2]==(rev,source):
             with st.container(border=True):
@@ -410,7 +463,7 @@ else:
                     p.theory_source=source
                     s.pop("theory_preview")
                     st.rerun()
-        p.theory=st.text_area("수업자료에 담을 이론 설명",p.theory,key=theory_key,height=190)
+        p.theory=st.text_area("수업자료에 담을 이론 개요",p.theory,key=theory_key,height=190)
         if not p.theory.strip():
             st.caption("이론 설명을 반영하거나 직접 입력하면 두 파일에 포함됩니다.")
         st.divider()
@@ -420,7 +473,27 @@ else:
         ext, kind = ("pptx","presentationml.presentation") if slides else ("docx","wordprocessingml.document")
         import re
         filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", p.topic or "차시")[:80]
-        st.download_button(fmt+" 내려받기", export_lesson(p, issues, slides),
+        summaries=None
+        if slides:
+            from lesson_slides import lesson_sections
+            sections=lesson_sections(p)
+            source=json.dumps(sections,ensure_ascii=False)
+            if st.button("발표용 핵심 문장으로 AI 요약"):
+                try:
+                    fields={"title":{"type":"string"},"points":{"type":"array","items":{"type":"string"}}}
+                    schema={"type":"object","additionalProperties":False,"required":["slides"],"properties":{"slides":{"type":"array","items":{"type":"object","additionalProperties":False,"required":list(fields),"properties":fields}}}}
+                    with st.spinner("슬라이드별 핵심 문장을 정리하고 있습니다."):
+                        raw=generate({"원본 슬라이드":sections},"순서와 장수를 그대로 유지하세요. 슬라이드마다 내용을 드러내는 제목 28자 이내, 핵심 구절 1~3개 각 48자 이내로 축약하세요. 숫자·조건·부정·평가 기준을 보존하고 새 사실은 넣지 마세요. 학생에게 자연스러운 한국어를 쓰세요.",schema)
+                    result=json.loads(raw)["slides"]
+                    if len(result)!=len(sections) or any(not r["title"].strip() or len(r["title"])>32 or not 1<=len(r["points"])<=3 or any(not v.strip() or len(v)>60 for v in r["points"]) for r in result):
+                        raise ValueError("슬라이드 수 또는 문장 길이를 확인해 주세요.")
+                    s.slide_summary=(source,result)
+                except Exception as error:
+                    st.error(f"발표용 요약 실패 · {error}")
+            if s.get("slide_summary",(None,))[0]==source:
+                summaries=s.slide_summary[1]
+                st.caption("AI 요약을 적용했습니다. 상세 원문은 발표자 노트에 포함됩니다.")
+        st.download_button(fmt+" 내려받기", export_lesson(p, issues, slides, summaries),
                            f"{filename} {fmt}.{ext}", "application/vnd.openxmlformats-officedocument."+kind, type="primary")
 st.sidebar.download_button("다시 편집할 백업 저장(JSON)",p.model_dump_json(indent=2),"lesson.json","application/json")
 
