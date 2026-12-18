@@ -145,7 +145,6 @@ if "plan" not in s:
 def load(p):
     s.plan = p
     s.rev = s.get("rev",0)+1
-    s.pop("baseline",None)
     s.pop("suggestion",None)
     st.rerun()
 
@@ -273,9 +272,6 @@ else:
             st.warning(msg)
         if not issues:
             st.success("연결 및 시간 검사 통과")
-        if st.button("현재 설계안을 수정 전 기준으로 기록"):
-            s.baseline=p.model_dump_json(indent=2)
-            st.success("기록했습니다. 편집 후 평가 피드백에서 비교하세요.")
         context=p.model_dump(exclude={"ai_history","goal_suggestions","memo","kits"})
         signature=json.dumps(context,ensure_ascii=False)
         if st.button("AI 정합성 검토",disabled=not p.goals):
@@ -363,7 +359,6 @@ else:
                         pos=next(n for n,i in enumerate(items) if i.id==old.id)
                         items[pos]=new
                     updated.ai_history.append("정합성 검토 · "+new.text)
-                s.setdefault("baseline",p.model_dump_json(indent=2))
                 s.plan=updated
                 s.rev=rev+1
                 s.pop("suggestion")
@@ -402,11 +397,6 @@ else:
                     for title,field in [("연습 기회","practice"),("평가 근거","assessment"),("수업에 적용할 예시","action")]:
                         st.caption(title)
                         st.write(result[field])
-        if "baseline" in s:
-            import difflib
-            diff=list(difflib.unified_diff(s.baseline.splitlines(),p.model_dump_json(indent=2).splitlines(),fromfile="수정 전",tofile="현재"))
-            if diff: st.code("\n".join(diff),language="diff")
-            else: st.info("기록 후 변경 사항이 없습니다.")
         if p.ai_history:
             st.subheader("채택한 AI 제안")
             for entry in p.ai_history:
